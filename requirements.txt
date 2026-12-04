@@ -1,7 +1,7 @@
 pydub===0.25.1
 numpy===2.5.1
 soundfile===0.14.0
-mlx-audio===0.6.3
+mlx-audio===0.6.9
 transformers===5.22.1
 audioop-lts===0.2.2
 fastapi===0.162.0

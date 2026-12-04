@@ -1,3 +1,4 @@
+import threading
 from typing import Any
 
 import numpy as np
@@ -21,6 +22,9 @@ SAMPLING_KEYS = (
     "repetition_penalty",
     "max_tokens",
 )
+
+# The route runs in FastAPI's threadpool; models are shared, so generate one at a time.
+_generation_lock = threading.Lock()
 
 
 def _get_model(app: Any, mode: str):
@@ -51,7 +55,7 @@ def _sampling_options(payload: dict) -> dict:
 
 
 @generate_routes.post("/")
-async def generate_speech(request: Request, payload: dict):
+def generate_speech(request: Request, payload: dict):
     """
     Generate MP3 from text using an MLX Qwen3-TTS model.
 
@@ -100,9 +104,6 @@ async def generate_speech(request: Request, payload: dict):
     if mode == "generate" and not instruct:
         raise HTTPException(400, "Generate mode requires: instruct")
 
-    # Load the matching model on first use (lazy loading, cached per mode).
-    model = _get_model(request.app, mode)
-
     sampling = _sampling_options(payload)
     ref_entry = None
     ref_audio_path = None
@@ -114,29 +115,31 @@ async def generate_speech(request: Request, payload: dict):
         except (ValueError, KeyError) as e:
             raise HTTPException(400, str(e)) from e
 
-    # Generate audio
-    try:
-        if mode == "clone":
-            results = list(
-                model.generate(
-                    text=text,
-                    ref_audio=str(ref_audio_path),
-                    ref_text=ref_entry["text"],
-                    lang_code=lang,
-                    **sampling,
+    with _generation_lock:
+        # Load the matching model on first use (lazy loading, cached per mode).
+        model = _get_model(request.app, mode)
+        try:
+            if mode == "clone":
+                results = list(
+                    model.generate(
+                        text=text,
+                        ref_audio=str(ref_audio_path),
+                        ref_text=ref_entry["text"],
+                        lang_code=lang,
+                        **sampling,
+                    )
                 )
-            )
-        else:
-            results = list(
-                model.generate_voice_design(
-                    text=text,
-                    language=lang,
-                    instruct=instruct,
-                    **sampling,
+            else:
+                results = list(
+                    model.generate_voice_design(
+                        text=text,
+                        language=lang,
+                        instruct=instruct,
+                        **sampling,
+                    )
                 )
-            )
-    except Exception as e:
-        raise HTTPException(500, f"Generation failed: {e!s}") from e
+        except Exception as e:
+            raise HTTPException(500, f"Generation failed: {e!s}") from e
 
     if not results:
         raise HTTPException(500, "No audio generated")

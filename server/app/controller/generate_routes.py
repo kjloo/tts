@@ -1,9 +1,9 @@
+import threading
 from typing import Any
 
 import numpy as np
 import soundfile as sf
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.concurrency import run_in_threadpool
 
 from app.service.dataset_service import DatasetService
 from app.utils import get_unique_path
@@ -23,8 +23,8 @@ SAMPLING_KEYS = (
     "max_tokens",
 )
 
-MIN_AUDIO_DURATION = 2.0  # seconds — guard against clipped/under-generated output
-MAX_AUDIO_DURATION = 60.0  # seconds — cap to prevent unbounded memory use
+# The route runs in FastAPI's threadpool; models are shared, so generate one at a time.
+_generation_lock = threading.Lock()
 
 
 def _get_model(app: Any, mode: str):
@@ -54,112 +54,8 @@ def _sampling_options(payload: dict) -> dict:
     return options
 
 
-def _generate_speech_sync(request: Request, payload: dict):
-    """
-    Synchronous worker that does the blocking generation + MP3 write.
-    Runs in a threadpool so the async event loop stays free.
-    """
-    text = payload.get("text")
-    lang = payload.get("lang")
-    name = payload.get("name")
-    ref = payload.get("ref")
-    filename = payload.get("filename") or payload.get("out")
-    instruct = payload.get("instruct")
-    min_audio_duration = payload.get("min_audio_duration") or MIN_AUDIO_DURATION
-    # Clamp to [MIN_AUDIO_DURATION, MAX_AUDIO_DURATION] to prevent unbounded padding
-    min_audio_duration = max(
-        MIN_AUDIO_DURATION, min(float(min_audio_duration), MAX_AUDIO_DURATION)
-    )
-
-    mode = payload.get("mode")
-    if mode is None:
-        # Backwards compatibility for older clients that sent name/ref only.
-        mode = "clone" if name and ref else "generate"
-
-    if mode not in MODEL_IDS:
-        raise HTTPException(400, "Invalid mode: expected 'clone' or 'generate'")
-    if not text or not lang:
-        raise HTTPException(400, "Missing required fields: text, lang")
-    if mode == "clone" and not all([name, ref]):
-        raise HTTPException(400, "Clone mode requires: name, ref")
-    if mode == "generate" and not instruct:
-        raise HTTPException(400, "Generate mode requires: instruct")
-
-    # Load the matching model on first use (lazy loading, cached per mode).
-    model = _get_model(request.app, mode)
-
-    sampling = _sampling_options(payload)
-    ref_entry = None
-    ref_audio_path = None
-
-    if mode == "clone":
-        try:
-            ref_entry = DatasetService.get_reference(name, ref)
-            ref_audio_path = DatasetService.get_reference_audio_path(name, ref)
-        except (ValueError, KeyError) as e:
-            raise HTTPException(400, str(e)) from e
-
-    # Generate audio (blocking MLX inference)
-    try:
-        if mode == "clone":
-            results = list(
-                model.generate(
-                    text=text,
-                    ref_audio=str(ref_audio_path),
-                    ref_text=ref_entry["text"],
-                    lang_code=lang,
-                    **sampling,
-                )
-            )
-        else:
-            results = list(
-                model.generate_voice_design(
-                    text=text,
-                    language=lang,
-                    instruct=instruct,
-                    **sampling,
-                )
-            )
-    except Exception as e:
-        raise HTTPException(500, f"Generation failed: {e!s}") from e
-
-    if not results:
-        raise HTTPException(500, "No audio generated")
-
-    # Post-process audio to guard against clipping / under-generation on short inputs
-    audio_data = np.array(results[0].audio)
-    sr = getattr(model, "sample_rate", 24000)
-    if len(audio_data) / sr < min_audio_duration:
-        # Pad with silence to meet minimum duration, but never exceed MAX_AUDIO_DURATION total
-        current_duration = len(audio_data) / sr
-        target_duration = min(min_audio_duration, MAX_AUDIO_DURATION)
-        samples_to_add = int((target_duration - current_duration) * sr)
-        if samples_to_add > 0:
-            silence = np.zeros(samples_to_add, dtype=audio_data.dtype)
-            audio_data = np.concatenate([audio_data, silence])
-
-    # Save as MP3
-    file_speaker = name if mode == "clone" else (name or "Design")
-    out_path = get_unique_path(
-        "output",
-        "clone" if mode == "clone" else "voice_design",
-        file_speaker,
-        lang,
-        filename,
-        suffix=".mp3",
-    )
-
-    sf.write(str(out_path), audio_data, sr, format="MP3")
-
-    return {
-        "filepath": f"/api/output/{out_path.name}",
-        "filename": out_path.name,
-        "mode": mode,
-    }
-
-
 @generate_routes.post("/")
-async def generate_speech(request: Request, payload: dict):
+def generate_speech(request: Request, payload: dict):
     """
     Generate MP3 from text using an MLX Qwen3-TTS model.
 
@@ -181,12 +77,91 @@ async def generate_speech(request: Request, payload: dict):
         "top_k": 50,               // generate (optional)
         "top_p": 1.0,              // generate (optional)
         "repetition_penalty": 1.05, // generate (optional)
-        "max_tokens": 2048,        // generate (optional)
-        "min_audio_duration": 2.0  // optional, seconds (pads short outputs)
+        "max_tokens": 2048         // generate (optional)
     }
 
     The filename is optional. When provided, it is indexed starting at _01
     (e.g. Fiora_hello_01.mp3) and prefixed with the speaker name in clone mode.
     """
-    # Offload all blocking work to a threadpool so the event loop isn't blocked
-    return await run_in_threadpool(_generate_speech_sync, request, payload)
+    text = payload.get("text")
+    lang = payload.get("lang")
+    name = payload.get("name")
+    ref = payload.get("ref")
+    filename = payload.get("filename") or payload.get("out")
+    instruct = payload.get("instruct")
+
+    mode = payload.get("mode")
+    if mode is None:
+        # Backwards compatibility for older clients that sent name/ref only.
+        mode = "clone" if name and ref else "generate"
+
+    if mode not in MODEL_IDS:
+        raise HTTPException(400, "Invalid mode: expected 'clone' or 'generate'")
+    if not text or not lang:
+        raise HTTPException(400, "Missing required fields: text, lang")
+    if mode == "clone" and not all([name, ref]):
+        raise HTTPException(400, "Clone mode requires: name, ref")
+    if mode == "generate" and not instruct:
+        raise HTTPException(400, "Generate mode requires: instruct")
+
+    sampling = _sampling_options(payload)
+    ref_entry = None
+    ref_audio_path = None
+
+    if mode == "clone":
+        try:
+            ref_entry = DatasetService.get_reference(name, ref)
+            ref_audio_path = DatasetService.get_reference_audio_path(name, ref)
+        except (ValueError, KeyError) as e:
+            raise HTTPException(400, str(e)) from e
+
+    with _generation_lock:
+        # Load the matching model on first use (lazy loading, cached per mode).
+        model = _get_model(request.app, mode)
+        try:
+            if mode == "clone":
+                results = list(
+                    model.generate(
+                        text=text,
+                        ref_audio=str(ref_audio_path),
+                        ref_text=ref_entry["text"],
+                        lang_code=lang,
+                        **sampling,
+                    )
+                )
+            else:
+                results = list(
+                    model.generate_voice_design(
+                        text=text,
+                        language=lang,
+                        instruct=instruct,
+                        **sampling,
+                    )
+                )
+        except Exception as e:
+            raise HTTPException(500, f"Generation failed: {e!s}") from e
+
+    if not results:
+        raise HTTPException(500, "No audio generated")
+
+    # Save as MP3. The filename is always indexed and prefixed by speaker name.
+    file_speaker = name if mode == "clone" else (name or "Design")
+    out_path = get_unique_path(
+        "output",
+        "clone" if mode == "clone" else "voice_design",
+        file_speaker,
+        lang,
+        filename,
+        suffix=".mp3",
+    )
+
+    audio_data = np.array(results[0].audio)
+    sr = getattr(model, "sample_rate", 24000)
+
+    sf.write(str(out_path), audio_data, sr, format="MP3")
+
+    return {
+        "filepath": f"/api/output/{out_path.name}",
+        "filename": out_path.name,
+        "mode": mode,
+    }

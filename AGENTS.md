@@ -108,3 +108,16 @@ make client/clean
 - **Do not auto-commit or auto-push changes** unless explicitly instructed by the user.
 - Stage changes with `git add` and present the diff for review before committing.
 - Wait for explicit approval before running `git commit` or `git push`.
+
+## Agent Operations (Devin)
+- **GitHub:** Use the `gh` CLI (already authenticated as the repo owner on the local Mac) for creating, editing and commenting on PRs. The Devin GitHub integration does not have PR write access to this repo.
+- **Where to test:** MLX generation only runs on Apple Silicon. Real-audio checks and running the server must happen on the local Mac checkout. Unit tests mock the models, so they run anywhere.
+- **Test environment:** If FastAPI `TestClient` fails with `Client.__init__() got an unexpected keyword argument 'app'`, the global Python has a starlette/httpx version mismatch. Run the tests in a throwaway venv instead of changing global packages:
+  ```bash
+  python3 -m venv /tmp/ttsvenv
+  /tmp/ttsvenv/bin/pip install fastapi httpx soundfile numpy pytest
+  cd server && /tmp/ttsvenv/bin/python -m pytest tests/ -q
+  ```
+- **Minimize approval prompts:** Batch local-machine commands into as few invocations as possible, and clean up temporary files and worktrees in the same step.
+- **Evidence over guesses:** Verify a fix with a measurement (e.g. same-seed before/after comparison) before keeping it. Remove changes that do not measurably help, especially ones that add complexity.
+- The Workflow Constraints above (no auto-commit/push, stage and show the diff, wait for approval) still apply.

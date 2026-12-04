@@ -6,10 +6,12 @@ output/
 
 # IDE
 .vscode/
+.devin/
 
 # Environment
 .direnv/
 __pycache__/
+.pytest_cache/
 
 .DS_Store
 
